@@ -95,11 +95,17 @@ def _disc_number(word: str) -> int:
     return 0
 
 
+# One runtime token: MM:SS, H:MM:SS, or NNN mins. Grouped so the constant is safe
+# to interpolate into a larger pattern.
+_RUNTIME_UNIT = r"(?:\d{1,3}:\d{2}(?::\d{2})?|\d+\s*mins?)"
+
+
 def parse_feature_line(line: str) -> Feature:
     """Parse a single feature text line into a :class:`Feature`."""
     technical_notes = None
     is_play_all = False
     runtime_seconds = None
+    runtime_parts: list[int] = []
     year = None
     feature_type = None
 
@@ -115,9 +121,15 @@ def parse_feature_line(line: str) -> Feature:
         line = line[:-1].strip()
 
     # 3. Extract runtime  (MM:SS) / (H:MM:SS) / (NNN mins) — Play-All wording is step 3a's.
-    runtime_match = re.search(r"\((\d{1,3}:\d{2}(?::\d{2})?|\d+\s*mins?)\)", line)
+    #    A "+"-joined list — "(2:43 + 18:15)" — is one entry whose parts the disc carries
+    #    as separate titles, so it lands in runtime_parts_seconds rather than a sum.
+    runtime_match = re.search(rf"\(({_RUNTIME_UNIT}(?:\s*\+\s*{_RUNTIME_UNIT})*)\)", line)
     if runtime_match:
-        runtime_seconds = parse_runtime(runtime_match.group(1))
+        units = [unit.strip() for unit in runtime_match.group(1).split("+")]
+        if len(units) > 1:
+            runtime_parts = [parse_runtime(unit) for unit in units]
+        else:
+            runtime_seconds = parse_runtime(units[0])
         line = line[: runtime_match.start()] + line[runtime_match.end() :]
         line = line.strip()
 
@@ -164,6 +176,7 @@ def parse_feature_line(line: str) -> Feature:
     return Feature(
         title=title,
         runtime_seconds=runtime_seconds,
+        runtime_parts_seconds=runtime_parts,
         feature_type=feature_type,
         year=year,
         technical_notes=technical_notes,
