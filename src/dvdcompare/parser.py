@@ -6,7 +6,7 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Tag
 
-from .models import Disc, Feature, FilmComparison, Release, SearchResult
+from .models import Cut, Disc, Feature, FilmComparison, Release, SearchResult
 
 _DISC_WORDS = {
     "ONE": 1,
@@ -486,6 +486,101 @@ def _release_header(h3: Tag) -> tuple[int | None, str]:
     return release_year, " - ".join(segment for segment in segments if segment)
 
 
+# The CUTS section: a page-level ``ul.dvd`` after the release table whose ``CUTS:`` header's li
+# holds one line per release — the release's words, then "no cuts" and what the release carries:
+# "Blu-ray ALL America- Example Pictures - No cuts - includes the theatrical cut (109:56) and
+# the director's cut (113:21)." The lines carry no link or marker tying them to the releases;
+# the release's own words (format, region, edition, studio) are what tie them.
+_CUTS_LINE_RE = re.compile(r"^(?P<prefix>.+?)\s+-\s+no cuts\b(?P<rest>.*)$", re.IGNORECASE)
+
+# A cut's name runs from the last boundary — a comma, semicolon, colon, closing paren, or a
+# joining word — back to its runtime's parenthesis, less leading fillers: "includes the
+# theatrical cut (109:56)" names the theatrical cut.
+_CUT_NAME_BOUNDARIES = (",", ";", ":", ")", " and ", " with ", " also ")
+_CUT_NAME_FILLERS = frozenset({"the", "a", "an", "includes", "including", "with", "and", "also", "following"})
+
+
+def _parse_cut_names(rest: str) -> list[Cut]:
+    """The cuts a CUTS line's "no cuts" remainder names, each with its stated runtime: every
+    ``(runtime)`` parenthesis contributes the name phrase before it. A remainder opening with
+    the parenthesis — "No cuts (116:30)" — states the release's runtime, not a cut, and names
+    none. Only "No cuts" descs reach here: a censored release's "Cuts:" desc lists deleted
+    scenes, whose runtimes name the scenes, not cut versions."""
+    rest = re.sub(r"^[\s-]+", "", rest.strip())
+    if rest.startswith("("):
+        return []
+    cuts: list[Cut] = []
+    for match in re.finditer(rf"\(({_RUNTIME_UNIT})\)", rest):
+        name = _cut_name_before(rest, match.start())
+        if name:
+            cuts.append(Cut(name=name, runtime_seconds=parse_runtime(match.group(1))))
+    return cuts
+
+
+def _cut_name_before(text: str, end: int) -> str:
+    """The name phrase preceding a runtime parenthesis: the text since the last boundary, with
+    leading fillers and stray punctuation gone."""
+    start = 0
+    for boundary in _CUT_NAME_BOUNDARIES:
+        index = text.rfind(boundary, 0, end)
+        if index >= 0 and index + len(boundary) > start:
+            start = index + len(boundary)
+    words = text[start:end].split()
+    while words and words[0].strip(",.;:").casefold() in _CUT_NAME_FILLERS:
+        words = words[1:]
+    return " ".join(words).strip(" ,.;:")
+
+
+def _release_tokens(text: str) -> frozenset:
+    """The comparable words of a release name or a CUTS line's prefix: case folded, punctuation
+    split, the edition's position in the words not mattering."""
+    return frozenset(re.findall(r"[a-z0-9']+", text.casefold()))
+
+
+def _attach_stated_cuts(soup: BeautifulSoup, releases: list[Release]) -> None:
+    """Attach the page-level CUTS section's per-release lines to the releases they name.
+
+    A line ties to a release when the token set of the line's prefix equals the token set of the
+    release's name — spacing, punctuation, and the edition's position differ between the two and
+    the words alone carry the tie. Releases sharing one token set (differing only by release
+    year) take their lines in page order; a line tying to no release is dropped.
+    """
+    header = soup.find("h3", string=re.compile(r"^\s*CUTS:\s*$", re.IGNORECASE))
+    if header is None:
+        return
+    li = header.find_parent("li")
+    if li is None:
+        return
+    description = li.find("div", class_="description")
+    if description is None:
+        return
+    section = description.find("ul")
+    if section is None:
+        return
+    lines = [
+        re.sub(r"\s+", " ", item.get_text()).strip()
+        for item in section.find_all("li", recursive=False)
+    ]
+    parsed = []
+    for line in lines:
+        match = _CUTS_LINE_RE.match(line)
+        if match is None:
+            continue
+        parsed.append((_release_tokens(match.group("prefix")), _parse_cut_names(match.group("rest"))))
+    by_tokens: dict[frozenset, list[Release]] = {}
+    for release in releases:
+        by_tokens.setdefault(_release_tokens(release.name), []).append(release)
+    taken: dict[frozenset, int] = {}
+    for tokens, cuts in parsed:
+        candidates = by_tokens.get(tokens)
+        if not candidates:
+            continue
+        index = taken.get(tokens, 0)
+        taken[tokens] = index + 1
+        if index < len(candidates):
+            candidates[index].cuts = cuts
+
+
 def parse_film_page(html: str | bytes) -> FilmComparison:
     """Parse a dvdcompare.net film comparison page into a :class:`FilmComparison`."""
     if isinstance(html, bytes):
@@ -604,6 +699,11 @@ def parse_film_page(html: str | bytes) -> FilmComparison:
                     sections=sections,
                 )
             )
+
+    # --- CUTS section ---
+    # The section sits outside the release table: attach its per-release lines to the
+    # releases by their words.
+    _attach_stated_cuts(soup, releases)
 
     return FilmComparison(
         title=title,
